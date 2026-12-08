@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """
-Génère une migration Flyway (Oracle) d'insertion de données de référence depuis un JSON.
-Chaque ligne n'est insérée que si elle n'existe pas déjà (clé de comparaison).
+Generate an Oracle Flyway migration that inserts reference data from a JSON file.
+Each row is inserted only if it does not already exist (based on the match key).
 
-Exemple :
-  python json_to_flyway.py pays.json \
-      --table REF_PAYS \
-      --keys code,libelle,actif \
+Examples:
+  # Simple reference table
+  python json_to_flyway.py countries.json \
+      --table REF_COUNTRY \
+      --keys code,label,active \
       --match-key code \
-      --map libelle=LIBELLE_FR \
-      --output V1_5__insert_ref_pays.sql
+      --map label=LABEL_EN \
+      --output V1_5__insert_ref_country.sql
+
+  # Child table linked to a parent table
+  python json_to_flyway.py cities.json \
+      --table REF_CITY \
+      --keys code,label \
+      --parent country=GN:COUNTRY_ID:REF_COUNTRY:CODE \
+      --match-key code,country \
+      --output V1_6__insert_ref_city.sql
 """
 import argparse
 import json
@@ -19,14 +28,14 @@ from datetime import datetime
 
 
 def to_column(key: str, mapping: dict) -> str:
-    """codePays -> CODE_PAYS (sauf mapping explicite)."""
+    """countryCode -> COUNTRY_CODE (unless explicitly mapped)."""
     if key in mapping:
         return mapping[key]
     return re.sub(r"(?<!^)(?=[A-Z])", "_", key.split(".")[-1]).upper()
 
 
 def get_value(item: dict, path: str):
-    """Supporte les clés imbriquées : 'pays.code'."""
+    """Support nested keys: 'country.code'. Returns None if missing."""
     for part in path.split("."):
         if not isinstance(item, dict) or part not in item:
             return None
@@ -35,9 +44,10 @@ def get_value(item: dict, path: str):
 
 
 def to_sql(value) -> str:
+    """Convert a JSON value to an Oracle SQL literal."""
     if value is None:
         return "NULL"
-    if isinstance(value, bool):          # avant int (bool hérite de int)
+    if isinstance(value, bool):          # must be checked before int (bool is a subclass of int)
         return "1" if value else "0"
     if isinstance(value, (int, float)):
         return str(value)
@@ -51,14 +61,23 @@ def condition(col: str, val: str) -> str:
 
 
 def main():
-    p = argparse.ArgumentParser(description="JSON -> migration Flyway Oracle (insert if not exists)")
-    p.add_argument("input", help="Fichier JSON (liste d'objets)")
-    p.add_argument("--table", required=True, help="Table cible (ex: SCHEMA.REF_PAYS)")
-    p.add_argument("--keys", required=True, help="Clés JSON à extraire, séparées par des virgules")
-    p.add_argument("--match-key", required=True, help="Clé(s) de comparaison (composite possible : a,b)")
-    p.add_argument("--map", action="append", default=[], help="Mapping clé=COLONNE (répétable)")
-    p.add_argument("--root", help="Chemin vers la liste si le JSON est un objet (ex: data.items)")
-    p.add_argument("--output", help="Fichier .sql (défaut : stdout)")
+    p = argparse.ArgumentParser(
+        description="JSON -> Oracle Flyway migration (insert if not exists)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    p.add_argument("input", help="JSON file (list of objects)")
+    p.add_argument("--table", required=True, help="Target table (e.g. SCHEMA.REF_COUNTRY)")
+    p.add_argument("--keys", required=True, help="Comma-separated JSON keys to extract")
+    p.add_argument("--match-key", required=True,
+                   help="Key(s) used to check existence (composite allowed: a,b)")
+    p.add_argument("--map", action="append", default=[],
+                   help="Explicit mapping key=COLUMN (repeatable)")
+    p.add_argument("--parent", action="append", default=[],
+                   help="Parent link: key[=default]:FK_COLUMN:PARENT_TABLE:MATCH_COLUMN[:ID_COLUMN] "
+                        "or =VALUE:... for a fixed value (repeatable, ID_COLUMN defaults to ID)")
+    p.add_argument("--root", help="Path to the list when the JSON root is an object (e.g. data.items)")
+    p.add_argument("--output", help="Output .sql file (default: stdout)")
     args = p.parse_args()
 
     with open(args.input, encoding="utf-8") as f:
@@ -66,39 +85,70 @@ def main():
     if args.root:
         data = get_value(data, args.root)
     if not isinstance(data, list):
-        sys.exit("Le JSON doit être une liste (utilise --root si besoin).")
+        sys.exit("JSON must be a list (use --root if needed).")
 
     keys = [k.strip() for k in args.keys.split(",") if k.strip()]
+    mapping = dict(m.split("=", 1) for m in args.map)
+
+    # Parent links: JSON key -> (parent table, match column, id column, default value)
+    parents = {}
+    for spec in args.parent:
+        parts = spec.split(":")
+        if len(parts) not in (4, 5):
+            sys.exit(f"Invalid --parent: {spec}")
+        key_spec, fk_col, p_table, p_match = parts[:4]
+        p_id = parts[4] if len(parts) == 5 else "ID"
+        # "key", "key=default" or "=value" (fixed value, no JSON key)
+        key, _, default = key_spec.partition("=")
+        key = key or fk_col
+        parents[key] = (p_table, p_match, p_id, default or None)
+        mapping[key] = fk_col
+        if key not in keys:
+            keys.append(key)
+
     match_keys = [k.strip() for k in args.match_key.split(",") if k.strip()]
     missing = [k for k in match_keys if k not in keys]
     if missing:
-        sys.exit(f"--match-key doit faire partie de --keys : {missing}")
-    mapping = dict(m.split("=", 1) for m in args.map)
+        sys.exit(f"--match-key must be part of --keys or --parent: {missing}")
+
+    def value_of(item, key):
+        """SQL value for a key; parent keys become a subquery resolving the parent ID."""
+        val = get_value(item, key)
+        if key in parents and val is None:
+            val = parents[key][3]            # default / fixed value
+        raw = to_sql(val)
+        if key in parents and raw != "NULL":
+            p_table, p_match, p_id, _ = parents[key]
+            return f"(SELECT {p_id} FROM {p_table} WHERE {p_match} = {raw})"
+        return raw
 
     cols = [to_column(k, mapping) for k in keys]
     lines = [
-        f"-- Généré le {datetime.now():%Y-%m-%d %H:%M} depuis {args.input}",
-        f"-- Table : {args.table} | Comparaison sur : {', '.join(match_keys)}",
+        f"-- Generated on {datetime.now():%Y-%m-%d %H:%M} from {args.input}",
+        f"-- Table: {args.table} | Match on: {', '.join(match_keys)}",
         "",
     ]
 
+    count = 0
     for i, item in enumerate(data):
-        values = {k: to_sql(get_value(item, k)) for k in keys}
+        values = {k: value_of(item, k) for k in keys}
         if any(values[k] == "NULL" for k in match_keys):
-            print(f"[WARN] élément {i} ignoré : clé de comparaison nulle", file=sys.stderr)
+            print(f"[WARN] item {i} skipped: null match key", file=sys.stderr)
             continue
         where = " AND ".join(condition(to_column(k, mapping), values[k]) for k in match_keys)
+        # INSERT ... SELECT FROM DUAL allows a WHERE clause (not possible with VALUES)
         lines.append(
             f"INSERT INTO {args.table} ({', '.join(cols)})\n"
             f"SELECT {', '.join(values[k] for k in keys)} FROM DUAL\n"
             f"WHERE NOT EXISTS (SELECT 1 FROM {args.table} WHERE {where});\n"
         )
+        count += 1
 
     sql = "\n".join(lines)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
             f.write(sql)
-        print(f"{len(data)} éléments -> {args.output}", file=sys.stderr)
+        print(f"{count} statements -> {args.output}", file=sys.stderr)
     else:
         print(sql)
 
