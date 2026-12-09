@@ -21,6 +21,16 @@ Examples:
       --parent country=GN:COUNTRY_ID:REF_COUNTRY:CODE \
       --match-key code,country \
       --output V1_6__insert_ref_city.sql
+
+  python json_to_flyway.py table-ref/responseConfidentiality.json \
+  --table IS_REF_MESSAGE_CONFIDENTIALITY_RMC \
+  --keys code,name,sortOrder --match-key code \
+  --sequence IS_RMC_S --id-column RMC_ID \
+  --extra-sql RMC_CREATED_AT=CURRENT_TIMESTAMP --extra RMC_CREATED_BY=SYSTEM_USER \
+  --extra-sql RMC_UPDATED_AT=CURRENT_TIMESTAMP --extra RMC_UPDATED_BY=SYSTEM_USER \
+  --map name=RMC_LABEL_EN,code=RMC_CODE,sortOrder=RMC_SORT_ORDER \
+  --parent RCH_CODE=EUROPOL:RCH_ID:IS_REF_CHANNEL_RCH:RCH_CODE:RCH_ID \
+  --root data --output V1.1.47__INSERT_REF_CONFIDENTIALITY.sql
 """
 import argparse
 import json
