@@ -98,7 +98,8 @@ def main():
         sys.exit("JSON must be a list (use --root if needed).")
 
     keys = [k.strip() for k in args.keys.split(",") if k.strip()]
-    mapping = dict(m.split("=", 1) for m in args.map)
+    # --map accepts "a=COL_A" repeated or "a=COL_A,b=COL_B" in one go
+    mapping = dict(pair.split("=", 1) for m in args.map for pair in m.split(",") if "=" in pair)
 
     # Parent links: JSON key -> (parent table, match column, id column, default value)
     parents = {}
@@ -117,6 +118,9 @@ def main():
             keys.append(key)
 
     match_keys = [k.strip() for k in args.match_key.split(",") if k.strip()]
+    # Match keys may be given as JSON keys or as column names (e.g. RMC_CODE -> code)
+    by_column = {to_column(k, mapping): k for k in keys}
+    match_keys = [k if k in keys else by_column.get(k, k) for k in match_keys]
     missing = [k for k in match_keys if k not in keys]
     if missing:
         sys.exit(f"--match-key must be part of --keys or --parent: {missing}")
