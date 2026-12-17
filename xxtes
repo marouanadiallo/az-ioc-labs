@@ -1,0 +1,141 @@
+@Mapper(componentModel = "spring")
+public interface AddressabilityMapper {
+
+    @Mapping(target = "id", source = "entity.id")
+    @Mapping(target = "children", source = "children")
+    AddressBookResponse toResponse(Addressability entity, List<AddressBookResponse> children);
+}
+
+@Service
+@RequiredArgsConstructor
+public class AddressabilityService {
+
+    private final AddressabilityRepository repository;
+    private final AddressabilityMapper mapper;
+
+    @Transactional(readOnly = true)
+    public List<AddressBookResponse> getTree() {
+        Map<Long, List<Addressability>> byParent = new HashMap<>();
+        for (var a : repository.findAll(Sort.by("title", "id"))) {
+            Long parentId = a.getParent() == null ? null : a.getParent().getId();
+            byParent.computeIfAbsent(parentId, k -> new ArrayList<>()).add(a);
+        }
+        return build(null, byParent); // null = les racines
+    }
+
+    private List<AddressBookResponse> build(
+            Long parentId, Map<Long, List<Addressability>> byParent) {
+        return byParent.getOrDefault(parentId, List.of()).stream()
+            .map(a -> mapper.toResponse(a, build(a.getId(), byParent)))
+            .toList();
+    }
+}
+
+@GetMapping
+public List<AddressBookResponse> getTree() {
+    log.info("GET /v1/addressabilities - getting address book tree");
+    return service.getTree();
+}
+
+@ExtendWith(MockitoExtension.class)
+class AddressabilityServiceTest {
+
+    @Mock
+    private AddressabilityRepository repository;
+
+    private AddressabilityService service;
+
+    @BeforeEach
+    void setUp() {
+        service = new AddressabilityService(
+            repository, Mappers.getMapper(AddressabilityMapper.class));
+    }
+
+    @Test
+    void should_build_tree_even_when_child_comes_before_parent() {
+        var police = node(1L, "Police", null);
+        var brigade = node(2L, "Brigade", police);
+        var unit = node(3L, "Unit", brigade);
+        givenRows(unit, brigade, police);
+
+        var tree = service.getTree();
+
+        assertThat(tree).extracting(AddressBookResponse::id).containsExactly(1L);
+        var child = tree.getFirst().children().getFirst();
+        assertThat(child.id()).isEqualTo(2L);
+        assertThat(child.children()).extracting(AddressBookResponse::id).containsExactly(3L);
+    }
+
+    @Test
+    void should_keep_repository_order() {
+        givenRows(node(1L, "Alpha", null), node(2L, "Beta", null));
+
+        assertThat(service.getTree())
+            .extracting(AddressBookResponse::title)
+            .containsExactly("Alpha", "Beta");
+        verify(repository).findAll(Sort.by("title", "id"));
+    }
+
+    @Test
+    void should_return_empty_children_for_leaf() {
+        givenRows(node(1L, "Alpha", null));
+
+        assertThat(service.getTree().getFirst().children()).isEmpty();
+    }
+
+    @Test
+    void should_map_boolean_flags() {
+        var entity = node(1L, "Alpha", null);
+        entity.setAddressable(true);
+        givenRows(entity);
+
+        assertThat(service.getTree().getFirst().isAddressable()).isTrue();
+    }
+
+    @Test
+    void should_return_empty_list_when_no_data() {
+        givenRows();
+
+        assertThat(service.getTree()).isEmpty();
+    }
+
+    private void givenRows(Addressability... rows) {
+        when(repository.findAll(any(Sort.class))).thenReturn(List.of(rows));
+    }
+
+    private static Addressability node(Long id, String title, Addressability parent) {
+        var a = new Addressability();
+        a.setId(id);
+        a.setTitle(title);
+        a.setParent(parent);
+        return a;
+    }
+}
+
+
+@WebMvcTest(AddressabilityController.class)
+@AutoConfigureMockMvc(addFilters = false) // sans la sécurité
+class AddressabilityControllerTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private AddressabilityService service;
+
+    @Test
+    void should_return_tree() throws Exception {
+        when(service.getTree()).thenReturn(
+            List.of(response(1L, List.of(response(2L, List.of())))));
+
+        mockMvc.perform(get("/v1/addressabilities"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].id").value(1))
+            .andExpect(jsonPath("$[0].children[0].id").value(2));
+    }
+
+    private static AddressBookResponse response(Long id, List<AddressBookResponse> children) {
+        return new AddressBookResponse(id, "SN", "Title", "TYPE", "KEY",
+            true, false, false, false, true, false, children);
+    }
+}
